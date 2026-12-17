@@ -35,6 +35,8 @@ services:
 
 Con l’override usare entrambi i file, ad esempio `docker compose -f docker-compose.yml -f compose.ca.yml up -d`.
 
+Per accettare qualsiasi certificato HTTPS dalla sorgente MISP, impostare `MISP_TLS_VERIFY=false` nelle variabili dello stack. Questo disattiva la verifica del certificato e del nome host per il download da MISP e genera un avviso all’avvio. Il valore predefinito è `true`. Senza la verifica dell’identità del server, un intermediario può intercettare le credenziali o alterare il feed.
+
 ## Docker Compose
 
 1. Copiare `.env.example` in `.env` e impostare i parametri della sorgente. Salvare la credenziale in un file di una sola riga, con percorso in `MISP_AUTH_SECRET_FILE`. Sul Docker Engine di produzione il processo gira con UID/GID `10001`. Per Docker Compose con segreto da file, assegnare al file il proprietario o il gruppo corrispondente e concedere il solo accesso necessario.
@@ -42,7 +44,7 @@ Con l’override usare entrambi i file, ad esempio `docker compose -f docker-com
 3. Eseguire `docker compose pull && docker compose up -d`. Il volume `feed-data` contiene la lista, la data dell’ultimo aggiornamento valido e lo stato dei tentativi. Conservarlo durante la sostituzione del container.
 4. Dalla rete di deployment controllare `docker compose logs ip-blocklist-misp` e `GET /status`. Al primo aggiornamento riuscito, `has_snapshot` vale `1` e `ipv4_count` è maggiore di zero.
 
-La configurazione Compose punta a `ghcr.io/shineofrider/ip-blocklist:v2.0.0`. `IP_BLOCKLIST_IMAGE` permette di selezionare un altro tag o un digest. GitHub Actions esegue i test e compila l’immagine per le PR. Un tag `vMAJOR.MINOR.PATCH` pubblica l’immagine corrispondente in GHCR. La versione per MISP parte da un volume dedicato e pubblica il primo elenco valido ricevuto da MISP.
+La configurazione Compose punta a `ghcr.io/shineofrider/ip-blocklist:v2.0.1`. `IP_BLOCKLIST_IMAGE` permette di selezionare un altro tag o un digest. GitHub Actions esegue i test e compila l’immagine per le PR. Un tag `vMAJOR.MINOR.PATCH` pubblica l’immagine corrispondente in GHCR. La versione per MISP parte da un volume dedicato e pubblica il primo elenco valido ricevuto da MISP.
 
 ### Parametri operativi
 
