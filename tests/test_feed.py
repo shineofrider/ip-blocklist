@@ -151,6 +151,16 @@ class FeedTest(unittest.TestCase):
         with self.assertRaisesRegex(FeedError, "^http_401$"):
             FeedSource(replace(self.config, authorization="incorrect")).fetch()
 
+    def test_explicit_tls_opt_out_accepts_untrusted_misp_certificate(self):
+        source = FeedSource(replace(self.config, ca_file=None, verify_tls=False))
+        self.assertEqual(source.fetch().text(), "192.0.2.1\n")
+        self.assertEqual(self.server.requests, [("/feed", AUTHORIZATION, None)])
+
+        self.set_response(b"", 302, Location=self.url + "/unexpected")
+        with self.assertRaisesRegex(FeedError, "^http_302$"):
+            source.fetch()
+        self.assertEqual([request[0] for request in self.server.requests], ["/feed", "/feed"])
+
     def test_input_and_gateway_limits(self):
         self.set_response(b"192.0.2.1\n198.51.100.1\n")
         with self.assertRaisesRegex(FeedError, "^checkpoint_address_limit$"):
@@ -246,6 +256,22 @@ class ConfigTest(unittest.TestCase):
                 with patch.dict(os.environ, dict(env, MISP_FEED_URL=invalid), clear=True):
                     with self.assertRaisesRegex(ValueError, "must be an HTTPS URL"):
                         FeedConfig.from_env()
+
+    def test_misp_tls_verification_defaults_to_true_and_requires_explicit_opt_out(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "auth"
+            path.write_text(AUTHORIZATION + "\n", encoding="utf-8")
+            env = {
+                "MISP_FEED_URL": "https://misp.example/attributes/restSearch",
+                "MISP_AUTH_FILE": str(path),
+            }
+            with patch.dict(os.environ, env, clear=True):
+                self.assertTrue(FeedConfig.from_env().verify_tls)
+                os.environ["MISP_TLS_VERIFY"] = "false"
+                self.assertFalse(FeedConfig.from_env().verify_tls)
+                os.environ["MISP_TLS_VERIFY"] = "off"
+                with self.assertRaisesRegex(ValueError, "MISP_TLS_VERIFY must be true or false"):
+                    FeedConfig.from_env()
 
 
 if __name__ == "__main__":
