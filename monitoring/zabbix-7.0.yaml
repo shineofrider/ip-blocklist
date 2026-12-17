@@ -1,0 +1,176 @@
+zabbix_export:
+  version: '7.0'
+  template_groups:
+    - uuid: 4247cf5fb82b43289cd25d5eed5e15a5
+      name: Templates/Network feeds
+  templates:
+    - uuid: a545debc14b043828ac406cd156c4f4e
+      template: 'MISP IPv4 Network Feed'
+      name: 'MISP IPv4 Network Feed'
+      groups:
+        - name: Templates/Network feeds
+      items:
+        - uuid: fbfdf53bd97e41a3852b549ff82a1be9
+          name: 'Stato del normalizzatore'
+          type: HTTP_AGENT
+          key: misp.feed.status
+          delay: 1m
+          history: 7d
+          value_type: TEXT
+          url: '{$MISP.FEED.BASE.URL}/status'
+          status_codes: '200'
+          verify_peer: 'YES'
+          verify_host: 'YES'
+          triggers:
+            - uuid: 5e27158ebd3e4f62ba2c39eef8d7b90d
+              expression: 'nodata(/MISP IPv4 Network Feed/misp.feed.status,5m)=1'
+              name: 'Il normalizzatore MISP non fornisce dati a Zabbix'
+              priority: HIGH
+        - uuid: b04bc619df4048f38fe0cb39a4f3bfd2
+          name: 'Feed disponibile'
+          type: DEPENDENT
+          key: misp.feed.has_snapshot
+          history: 7d
+          value_type: UNSIGNED
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.has_snapshot'
+          master_item:
+            key: misp.feed.status
+          triggers:
+            - uuid: a4f0257fccae4c53a58e4ed7e03bdf9e
+              expression: 'last(/MISP IPv4 Network Feed/misp.feed.has_snapshot)=0'
+              name: 'Nessuna lista IPv4 valida'
+              priority: HIGH
+        - uuid: c6aa932137a14a1597ef9f86ac618ede
+          name: 'Età dell’ultima lista valida'
+          type: DEPENDENT
+          key: misp.feed.feed_age_seconds
+          history: 7d
+          value_type: UNSIGNED
+          units: s
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.feed_age_seconds'
+          master_item:
+            key: misp.feed.status
+          triggers:
+            - uuid: dc1f7523638a4c4a9dd69200867ed236
+              expression: 'last(/MISP IPv4 Network Feed/misp.feed.feed_age_seconds)>{$MISP.FEED.MAX.AGE} and last(/MISP IPv4 Network Feed/misp.feed.has_snapshot)=1'
+              name: 'La lista IPv4 è obsoleta'
+              priority: HIGH
+        - uuid: 2e74376c166f44d1af21983b1f75b77e
+          name: 'Errori di aggiornamento consecutivi'
+          type: DEPENDENT
+          key: misp.feed.consecutive_errors
+          history: 7d
+          value_type: UNSIGNED
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.consecutive_errors'
+          master_item:
+            key: misp.feed.status
+          triggers:
+            - uuid: d76c36f3d7d54653ad2c196e5c1914b4
+              expression: 'last(/MISP IPv4 Network Feed/misp.feed.consecutive_errors)>={$MISP.FEED.MAX.ERRORS}'
+              name: 'Aggiornamenti MISP falliti ripetutamente'
+              priority: WARNING
+        - uuid: bbbe9be12dc1493e98abda1575251dee
+          name: 'IPv4 pubblicati'
+          type: DEPENDENT
+          key: misp.feed.ipv4_count
+          history: 7d
+          value_type: UNSIGNED
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.ipv4_count'
+          master_item:
+            key: misp.feed.status
+        - uuid: e0a5c06b321b417c9ceaf089efc014c9
+          name: 'IPv6 scartati nell’ultimo aggiornamento valido'
+          type: DEPENDENT
+          key: misp.feed.ignored_ipv6
+          history: 7d
+          value_type: UNSIGNED
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.ignored_ipv6'
+          master_item:
+            key: misp.feed.status
+        - uuid: 98f1ec88983d4432a2c095c5f5924a79
+          name: 'Valori non validi nell’ultimo aggiornamento valido'
+          type: DEPENDENT
+          key: misp.feed.invalid
+          history: 7d
+          value_type: UNSIGNED
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.invalid'
+          master_item:
+            key: misp.feed.status
+        - uuid: 6951f0a28ee24896a322c185d1277a86
+          name: 'Duplicati nell’ultimo aggiornamento valido'
+          type: DEPENDENT
+          key: misp.feed.duplicates
+          history: 7d
+          value_type: UNSIGNED
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.duplicates'
+          master_item:
+            key: misp.feed.status
+        - uuid: f2f77799d30b483695bc14f8255ea81c
+          name: 'Ultimo aggiornamento valido'
+          type: DEPENDENT
+          key: misp.feed.last_success_at
+          history: 7d
+          value_type: UNSIGNED
+          units: unixtime
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.last_success_at'
+          master_item:
+            key: misp.feed.status
+        - uuid: 821496d04a21492386732423e7194ea1
+          name: 'Ultimo tentativo di aggiornamento'
+          type: DEPENDENT
+          key: misp.feed.last_attempt_at
+          history: 7d
+          value_type: UNSIGNED
+          units: unixtime
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.last_attempt_at'
+          master_item:
+            key: misp.feed.status
+        - uuid: e886de0cb1be4668a6690ee602cf27e6
+          name: 'Motivo dell’ultimo errore'
+          type: DEPENDENT
+          key: misp.feed.last_error
+          history: 7d
+          value_type: TEXT
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.last_error'
+          master_item:
+            key: misp.feed.status
+      macros:
+        - macro: '{$MISP.FEED.BASE.URL}'
+          value: 'https://feed.example.internal'
+          description: 'URL base del normalizzatore senza slash finale'
+        - macro: '{$MISP.FEED.MAX.AGE}'
+          value: '1800'
+          description: 'Età massima della lista valida, in secondi'
+        - macro: '{$MISP.FEED.MAX.ERRORS}'
+          value: '3'
+          description: 'Numero di errori consecutivi prima dell’avviso'

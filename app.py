@@ -1,501 +1,167 @@
-import os
-import re
-import time
-import poplib
-import imaplib
-import email
-import sqlite3
+"""Publish the last complete MISP update as a Check Point IPv4 Network Feed."""
+
 import logging
-import ipaddress
+import os
+import sqlite3
 import threading
+import time
+from contextlib import closing
+from pathlib import Path
 
-from datetime import datetime, timedelta
-from email.header import decode_header
-from flask import Flask, Response
+from flask import Flask, Response, jsonify
+from waitress import serve
 
-
-DB_FILE = "/data/ip_blocklist.db"
-
-app = Flask(__name__)
-
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s [%(levelname)s] %(message)s"
-)
-
-IPV4_REGEX = re.compile(
-    r"\b(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
-    r"(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b"
-)
+from misp_feed import FeedConfig, FeedError, FeedSource, positive_env
 
 
-def getenv_bool(name, default="false"):
-    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "y", "on")
+LOG = logging.getLogger(__name__)
 
 
-def get_mail_protocol():
-    return os.getenv("MAIL_PROTOCOL", "imap").strip().lower()
+class FeedStore:
+    def __init__(self, path):
+        self.path = path
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS feed (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    body TEXT,
+                    ipv4_count INTEGER NOT NULL DEFAULT 0,
+                    last_success_at INTEGER NOT NULL DEFAULT 0,
+                    last_attempt_at INTEGER NOT NULL DEFAULT 0,
+                    consecutive_errors INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    ignored_ipv6 INTEGER NOT NULL DEFAULT 0,
+                    invalid INTEGER NOT NULL DEFAULT 0,
+                    duplicates INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+            db.execute("INSERT OR IGNORE INTO feed (id) VALUES (1)")
 
+    def snapshot(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("SELECT body FROM feed WHERE id = 1").fetchone()[0]
 
-def get_poll_interval():
-    return int(os.getenv("POLL_INTERVAL", "300"))
-
-
-def get_retention_days():
-    return int(os.getenv("RETENTION_DAYS", "60"))
-
-
-def get_exclusion_items():
-    filename = "/config/exclusions.txt"
-
-    if not os.path.exists(filename):
-        return []
-
-    items = []
-
-    with open(filename, "r", encoding="utf-8") as f:
-
-        for line in f:
-            line = line.strip()
-
-            if not line:
-                continue
-
-            if line.startswith("#"):
-                continue
-
-            items.append(line)
-
-    return items
-
-
-def init_db():
-    conn = sqlite3.connect(DB_FILE)
-    cur = conn.cursor()
-
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS ips (
-            ip TEXT PRIMARY KEY,
-            first_seen TEXT NOT NULL,
-            last_seen TEXT NOT NULL
+    def status(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute("""
+                SELECT (body IS NOT NULL) AS has_snapshot, ipv4_count,
+                    last_success_at, last_attempt_at, consecutive_errors, last_error,
+                    ignored_ipv6, invalid, duplicates
+                FROM feed WHERE id = 1
+            """).fetchone()
+        status = dict(row)
+        status["feed_age_seconds"] = (
+            max(0, int(time.time()) - status["last_success_at"]) if status["has_snapshot"] else 0
         )
-    """)
+        return status
 
-    conn.commit()
-    conn.close()
+    def publish(self, result, attempted_at):
+        body = result.text()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""
+                UPDATE feed SET body = ?, ipv4_count = ?, last_success_at = ?,
+                    last_attempt_at = ?, consecutive_errors = 0, last_error = '',
+                    ignored_ipv6 = ?, invalid = ?, duplicates = ?
+                WHERE id = 1
+            """, (
+                body, len(result.addresses), int(time.time()), attempted_at,
+                result.ignored_ipv6, result.invalid, result.duplicates,
+            ))
 
-
-def decode_mime_header(value):
-    if not value:
-        return ""
-
-    decoded_parts = decode_header(value)
-    result = ""
-
-    for part, encoding in decoded_parts:
-        if isinstance(part, bytes):
-            result += part.decode(encoding or "utf-8", errors="ignore")
-        else:
-            result += part
-
-    return result
-
-
-def strip_html(html):
-    html = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", html)
-    html = re.sub(r"(?s)<.*?>", " ", html)
-
-    replacements = {
-        "&nbsp;": " ",
-        "&lt;": "<",
-        "&gt;": ">",
-        "&amp;": "&",
-        "&quot;": '"',
-        "&#39;": "'"
-    }
-
-    for old, new in replacements.items():
-        html = html.replace(old, new)
-
-    return html
+    def record_failure(self, error, attempted_at):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""
+                UPDATE feed SET last_attempt_at = ?, consecutive_errors = consecutive_errors + 1,
+                    last_error = ?
+                WHERE id = 1
+            """, (attempted_at, error))
 
 
-def extract_text_from_email(msg):
-    body_parts = []
-
-    if msg.is_multipart():
-        for part in msg.walk():
-            content_type = part.get_content_type()
-            content_disposition = str(part.get("Content-Disposition", ""))
-
-            if "attachment" in content_disposition.lower():
-                continue
-
-            payload = part.get_payload(decode=True)
-            if not payload:
-                continue
-
-            charset = part.get_content_charset() or "utf-8"
-
-            try:
-                decoded = payload.decode(charset, errors="ignore")
-            except Exception:
-                decoded = payload.decode("utf-8", errors="ignore")
-
-            if content_type == "text/plain":
-                body_parts.append(decoded)
-
-            elif content_type == "text/html":
-                body_parts.append(strip_html(decoded))
-
-    else:
-        payload = msg.get_payload(decode=True)
-        if payload:
-            charset = msg.get_content_charset() or "utf-8"
-
-            try:
-                decoded = payload.decode(charset, errors="ignore")
-            except Exception:
-                decoded = payload.decode("utf-8", errors="ignore")
-
-            if msg.get_content_type() == "text/html":
-                decoded = strip_html(decoded)
-
-            body_parts.append(decoded)
-
-    return "\n".join(body_parts)
-
-
-def extract_ipv4_addresses(text):
-    return sorted(set(IPV4_REGEX.findall(text)))
-
-
-def build_exclusions(exclude_list):
-    exclusions = []
-
-    for item in exclude_list:
-        try:
-            if "/" in item:
-                exclusions.append(
-                    ipaddress.ip_network(item, strict=False)
-                )
-            else:
-                exclusions.append(
-                    ipaddress.ip_address(item)
-                )
-
-        except ValueError:
-            logging.warning("Esclusione non valida ignorata: %s", item)
-
-    return exclusions
-
-
-def is_excluded(ip, exclusions):
+def refresh_feed(source, store):
+    started = time.monotonic()
+    attempted_at = int(time.time())
     try:
-        ip_obj = ipaddress.ip_address(ip)
-
-        for exclusion in exclusions:
-            if isinstance(exclusion, ipaddress.IPv4Address):
-                if ip_obj == exclusion:
-                    return True
-            else:
-                if ip_obj in exclusion:
-                    return True
-
-        return False
-
-    except ValueError:
-        return True
-
-
-def filter_ips(found_ips, exclusions):
-    return [
-        ip
-        for ip in found_ips
-        if not is_excluded(ip, exclusions)
-    ]
-
-
-def save_ips(ips):
-    if not ips:
-        return 0
-
-    now = datetime.utcnow().isoformat(timespec="seconds")
-
-    conn = sqlite3.connect(DB_FILE)
-    cur = conn.cursor()
-
-    inserted = 0
-
-    for ip in ips:
-        try:
-            cur.execute("""
-                INSERT INTO ips (
-                    ip,
-                    first_seen,
-                    last_seen
-                )
-                VALUES (?, ?, ?)
-            """, (ip, now, now))
-
-            inserted += 1
-
-        except sqlite3.IntegrityError:
-            cur.execute("""
-                UPDATE ips
-                SET last_seen = ?
-                WHERE ip = ?
-            """, (now, ip))
-
-    conn.commit()
-    conn.close()
-
-    return inserted
-
-
-def cleanup_old_ips(retention_days):
-    if retention_days <= 0:
-        return
-
-    limit_date = datetime.utcnow() - timedelta(days=retention_days)
-    limit_text = limit_date.isoformat(timespec="seconds")
-
-    conn = sqlite3.connect(DB_FILE)
-    cur = conn.cursor()
-
-    cur.execute("""
-        DELETE FROM ips
-        WHERE last_seen < ?
-    """, (limit_text,))
-
-    deleted = cur.rowcount
-
-    conn.commit()
-    conn.close()
-
-    if deleted:
-        logging.info("Eliminati %s IP più vecchi di %s giorni", deleted, retention_days)
-
-
-def get_all_ips():
-    conn = sqlite3.connect(DB_FILE)
-    cur = conn.cursor()
-
-    cur.execute("""
-        SELECT ip
-        FROM ips
-    """)
-
-    rows = cur.fetchall()
-    conn.close()
-
-    ips = [row[0] for row in rows]
-
-    return sorted(
-        ips,
-        key=lambda value: ipaddress.ip_address(value)
-    )
-
-
-def process_email_message(raw_email, exclusions):
-    msg = email.message_from_bytes(raw_email)
-
-    subject = decode_mime_header(msg.get("Subject", ""))
-    sender = decode_mime_header(msg.get("From", ""))
-
-    body = extract_text_from_email(msg)
-
-    found_ips = extract_ipv4_addresses(body)
-    filtered_ips = filter_ips(found_ips, exclusions)
-
-    inserted = save_ips(filtered_ips)
-
-    logging.info(
-        "Email processata. Mittente=%s, Oggetto=%s, IP trovati=%s, IP validi=%s, IP nuovi=%s",
-        sender,
-        subject,
-        len(found_ips),
-        len(filtered_ips),
-        inserted
-    )
-
-
-def process_imap_mailbox(exclusions):
-    host = os.getenv("MAIL_HOST")
-    port = int(os.getenv("MAIL_PORT", "993"))
-    username = os.getenv("MAIL_USER")
-    password = os.getenv("MAIL_PASSWORD")
-    mailbox = os.getenv("IMAP_MAILBOX", "INBOX")
-    use_ssl = getenv_bool("MAIL_SSL", "true")
-
-    if not host or not username or not password:
-        logging.error("Configurazione IMAP incompleta")
-        return
-
-    logging.info("Connessione IMAP a %s:%s", host, port)
-
-    if use_ssl:
-        mail = imaplib.IMAP4_SSL(host, port)
+        result = source.fetch()
+        store.publish(result, attempted_at)
+    except FeedError as error:
+        LOG.warning("misp_update_failed reason=%s duration_seconds=%.2f", error, time.monotonic() - started)
+        store.record_failure(str(error), attempted_at)
     else:
-        mail = imaplib.IMAP4(host, port)
-
-    try:
-        mail.login(username, password)
-        mail.select(mailbox)
-
-        status, data = mail.search(None, "ALL")
-
-        if status != "OK":
-            logging.warning("Impossibile cercare messaggi nella mailbox IMAP")
-            return
-
-        message_ids = data[0].split()
-
-        if not message_ids:
-            logging.info("Nessuna email IMAP da processare")
-            return
-
-        logging.info("Email IMAP trovate: %s", len(message_ids))
-
-        for msg_id in message_ids:
-            try:
-                status, msg_data = mail.fetch(msg_id, "(RFC822)")
-
-                if status != "OK":
-                    logging.warning("Impossibile leggere email IMAP ID %s", msg_id)
-                    continue
-
-                raw_email = msg_data[0][1]
-
-                process_email_message(raw_email, exclusions)
-
-                mail.store(msg_id, "+FLAGS", "\\Deleted")
-
-            except Exception as e:
-                logging.exception("Errore processamento email IMAP ID %s: %s", msg_id, e)
-
-        mail.expunge()
-
-    finally:
-        try:
-            mail.logout()
-        except Exception:
-            pass
+        LOG.info(
+            "misp_update_ok ipv4=%d ipv6_ignored=%d invalid=%d duplicates=%d duration_seconds=%.2f",
+            len(result.addresses), result.ignored_ipv6, result.invalid, result.duplicates,
+            time.monotonic() - started,
+        )
 
 
-def process_pop3_mailbox(exclusions):
-    host = os.getenv("MAIL_HOST")
-    port = int(os.getenv("MAIL_PORT", "995"))
-    username = os.getenv("MAIL_USER")
-    password = os.getenv("MAIL_PASSWORD")
-    use_ssl = getenv_bool("MAIL_SSL", "true")
-
-    if not host or not username or not password:
-        logging.error("Configurazione POP3 incompleta")
-        return
-
-    logging.info("Connessione POP3 a %s:%s", host, port)
-
-    if use_ssl:
-        mail = poplib.POP3_SSL(host, port)
-    else:
-        mail = poplib.POP3(host, port)
-
-    try:
-        mail.user(username)
-        mail.pass_(password)
-
-        message_count, mailbox_size = mail.stat()
-
-        if message_count == 0:
-            logging.info("Nessuna email POP3 da processare")
-            return
-
-        logging.info("Email POP3 trovate: %s", message_count)
-
-        for index in range(1, message_count + 1):
-            try:
-                response, lines, octets = mail.retr(index)
-                raw_email = b"\n".join(lines)
-
-                process_email_message(raw_email, exclusions)
-
-                mail.dele(index)
-
-            except Exception as e:
-                logging.exception("Errore processamento email POP3 numero %s: %s", index, e)
-
-    finally:
-        try:
-            mail.quit()
-        except Exception:
-            pass
-
-
-def process_mailbox():
-    retention_days = get_retention_days()
-    exclusion_items = get_exclusion_items()
-    exclusions = build_exclusions(exclusion_items)
-    protocol = get_mail_protocol()
-
-    cleanup_old_ips(retention_days)
-
-    if protocol == "imap":
-        process_imap_mailbox(exclusions)
-
-    elif protocol in ("pop", "pop3"):
-        process_pop3_mailbox(exclusions)
-
-    else:
-        logging.error("Protocollo non valido: %s. Usa MAIL_PROTOCOL=imap oppure MAIL_PROTOCOL=pop3", protocol)
-
-
-def mail_worker():
-    interval_seconds = get_poll_interval()
-
-    logging.info("Worker avviato. Intervallo controllo: %s secondi", interval_seconds)
-
+def poll_feed(source, store, interval):
     while True:
         try:
-            process_mailbox()
-        except Exception as e:
-            logging.exception("Errore generale nel worker: %s", e)
+            refresh_feed(source, store)
+        except sqlite3.Error:
+            LOG.error("misp_update_failed reason=storage_error")
+        time.sleep(interval)
 
-        time.sleep(interval_seconds)
+
+def create_app(store):
+    app = Flask(__name__)
+
+    @app.after_request
+    def prevent_caching(response):
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.errorhandler(sqlite3.Error)
+    def storage_error(_error):
+        LOG.error("endpoint_failed reason=storage_error")
+        return jsonify(error="storage_error"), 503
+
+    @app.get("/")
+    def feed():
+        body = store.snapshot()
+        if body is None:
+            return Response(status=503, mimetype="text/plain")
+        return Response(body, mimetype="text/plain")
+
+    @app.get("/health")
+    def health():
+        store.status()
+        return Response("OK\n", mimetype="text/plain")
+
+    @app.get("/status")
+    def status():
+        return jsonify(store.status())
+
+    return app
 
 
-@app.route("/")
-def index():
-    ips = get_all_ips()
-    output = "\n".join(ips)
-
-    if output:
-        output += "\n"
-
-    return Response(
-        output,
-        mimetype="text/plain; charset=utf-8"
+def main():
+    logging.basicConfig(
+        level=os.getenv("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s [%(levelname)s] %(message)s",
     )
+    try:
+        config = FeedConfig.from_env()
+        source = FeedSource(config)
+        interval = positive_env("POLL_INTERVAL", 300)
+        port = positive_env("WEB_PORT", 8080, maximum=65535)
+        data_dir = Path(os.getenv("DATA_DIR", "/data"))
+        store = FeedStore(data_dir / "misp_feed.sqlite3")
+    except ValueError as error:
+        LOG.error("configuration_error: %s", error)
+        return 2
+    except (OSError, sqlite3.Error):
+        LOG.error("configuration_error: DATA_DIR must be writable")
+        return 2
 
-
-@app.route("/health")
-def health():
-    return Response(
-        "OK\n",
-        mimetype="text/plain; charset=utf-8"
-    )
+    app = create_app(store)
+    worker = threading.Thread(target=poll_feed, args=(source, store, interval), daemon=True)
+    worker.start()
+    LOG.info("misp_worker_started format=%s interval_seconds=%s", config.source_format, interval)
+    serve(app, host="0.0.0.0", port=port, expose_tracebacks=False)
+    return 0
 
 
 if __name__ == "__main__":
-    init_db()
-
-    worker = threading.Thread(target=mail_worker, daemon=True)
-    worker.start()
-
-    web_host = os.getenv("WEB_HOST", "0.0.0.0")
-    web_port = int(os.getenv("WEB_PORT", "80"))
-
-    app.run(
-        host=web_host,
-        port=web_port
-    )
+    raise SystemExit(main())
