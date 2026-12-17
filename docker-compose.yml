@@ -1,32 +1,47 @@
 services:
-  ip-blocklist:
-    build:
-      context: https://github.com/shineofrider/ip-blocklist.git
-
-    container_name: ip-blocklist
-
+  ip-blocklist-misp:
+    image: ${IP_BLOCKLIST_IMAGE:-ghcr.io/shineofrider/ip-blocklist:v2.0.0}
     restart: unless-stopped
-
     environment:
-      MAIL_PROTOCOL: imap
-
-      MAIL_HOST: ${MAIL_HOST}
-      MAIL_PORT: ${MAIL_PORT}
-      MAIL_SSL: ${MAIL_SSL}
-
-      MAIL_USER: ${MAIL_USER}
-      MAIL_PASSWORD: ${MAIL_PASSWORD}
-
-      POLL_INTERVAL: ${POLL_INTERVAL}
-      RETENTION_DAYS: ${RETENTION_DAYS}
-
+      MISP_FEED_URL: ${MISP_FEED_URL:?Impostare MISP_FEED_URL}
+      MISP_FEED_FORMAT: ${MISP_FEED_FORMAT:-misp-api}
+      MISP_AUTH_MODE: ${MISP_AUTH_MODE:-api-key}
+      MISP_AUTH_FILE: /run/secrets/misp_auth
+      MISP_AUTH_USERNAME: ${MISP_AUTH_USERNAME:-}
+      MISP_CSV_VALUE_COLUMN: ${MISP_CSV_VALUE_COLUMN:-value}
+      MISP_REQUEST_TIMEOUT: ${MISP_REQUEST_TIMEOUT:-15}
+      MISP_UPDATE_TIMEOUT: ${MISP_UPDATE_TIMEOUT:-180}
+      MISP_MAX_BYTES: ${MISP_MAX_BYTES:-67108864}
+      MISP_MAX_REQUESTS: ${MISP_MAX_REQUESTS:-1000}
+      MISP_MAX_IPV4: ${MISP_MAX_IPV4:-50000}
+      MISP_API_PAGE_SIZE: ${MISP_API_PAGE_SIZE:-1000}
+      POLL_INTERVAL: ${POLL_INTERVAL:-300}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    secrets:
+      - misp_auth
     volumes:
-      - /opt/ip-blocklist/data:/data
-      - /opt/ip-blocklist/exclusions.txt:/config/exclusions.txt:ro
-
+      - feed-data:/data
     networks:
       - reverseproxy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+secrets:
+  misp_auth:
+    file: ${MISP_AUTH_SECRET_FILE:?Impostare MISP_AUTH_SECRET_FILE}
+
+volumes:
+  feed-data:
 
 networks:
   reverseproxy:
     external: true
+    name: ${REVERSE_PROXY_NETWORK:-reverseproxy}
