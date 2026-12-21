@@ -156,6 +156,8 @@ def main():
         return 2
 
     app = create_app(store)
+    if not config.verify_tls:
+        LOG.warning("misp_tls_verification_disabled")
     worker = threading.Thread(target=poll_feed, args=(source, store, interval), daemon=True)
     worker.start()
     LOG.info("misp_worker_started format=%s interval_seconds=%s", config.source_format, interval)

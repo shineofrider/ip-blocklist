@@ -1,6 +1,6 @@
 services:
   ip-blocklist-misp:
-    image: ${IP_BLOCKLIST_IMAGE:-ghcr.io/shineofrider/ip-blocklist:v2.0.0}
+    image: ${IP_BLOCKLIST_IMAGE:-ghcr.io/shineofrider/ip-blocklist:v2.0.2}
     restart: unless-stopped
     environment:
       TZ: ${TZ:-Europe/Rome}
@@ -9,6 +9,7 @@ services:
       MISP_AUTH_MODE: ${MISP_AUTH_MODE:-api-key}
       MISP_AUTH_FILE: /run/secrets/misp_auth
       MISP_AUTH_USERNAME: ${MISP_AUTH_USERNAME:-}
+      MISP_TLS_VERIFY: ${MISP_TLS_VERIFY:-true}
       MISP_CSV_VALUE_COLUMN: ${MISP_CSV_VALUE_COLUMN:-value}
       MISP_REQUEST_TIMEOUT: ${MISP_REQUEST_TIMEOUT:-15}
       MISP_UPDATE_TIMEOUT: ${MISP_UPDATE_TIMEOUT:-180}

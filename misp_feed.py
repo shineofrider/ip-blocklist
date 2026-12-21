@@ -68,6 +68,7 @@ class FeedConfig:
     source_format: str
     authorization: str = field(repr=False)
     ca_file: str | None = None
+    verify_tls: bool = True
     csv_value_column: str = "value"
     request_timeout: int = 15
     update_timeout: int = 180
@@ -97,11 +98,16 @@ class FeedConfig:
         if source_format == "misp-api" and not parts.path.rstrip("/").endswith("/attributes/restSearch"):
             raise ValueError("For misp-api, MISP_FEED_URL must point to /attributes/restSearch")
 
+        verify_tls = os.getenv("MISP_TLS_VERIFY", "true").strip().lower()
+        if verify_tls not in ("true", "false"):
+            raise ValueError("MISP_TLS_VERIFY must be true or false")
+
         return cls(
             url=url,
             source_format=source_format,
             authorization=authorization_header(),
             ca_file=os.getenv("MISP_CA_FILE") or None,
+            verify_tls=verify_tls == "true",
             csv_value_column=os.getenv("MISP_CSV_VALUE_COLUMN", "value"),
             request_timeout=positive_env("MISP_REQUEST_TIMEOUT", 15),
             update_timeout=positive_env("MISP_UPDATE_TIMEOUT", 180),
@@ -356,7 +362,10 @@ class NormalizedFeed:
 class FeedSource:
     def __init__(self, config):
         context = ssl.create_default_context()
-        if config.ca_file:
+        if not config.verify_tls:
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+        elif config.ca_file:
             try:
                 context.load_verify_locations(cafile=config.ca_file)
             except (OSError, ssl.SSLError):
