@@ -44,10 +44,22 @@ Con l’override usare entrambi i file, ad esempio `docker compose -f docker-com
 
 La configurazione Compose punta a `ghcr.io/shineofrider/ip-blocklist:v2.0.0`. `IP_BLOCKLIST_IMAGE` permette di selezionare un altro tag o un digest. GitHub Actions esegue i test e compila l’immagine per le PR. Un tag `vMAJOR.MINOR.PATCH` pubblica l’immagine corrispondente in GHCR. La versione per MISP parte da un volume dedicato e pubblica il primo elenco valido ricevuto da MISP.
 
+### Fuso orario
+
+L'immagine include `tzdata` e usa `Europe/Rome` per impostazione predefinita. Il Compose passa la variabile `TZ` al container (modificabile in `.env`). I timestamp dei log applicativi seguono automaticamente l'ora solare (CET, UTC+1) e legale (CEST, UTC+2), senza modificare l'intervallo di polling né i timestamp Unix di `/status`. Gli eventuali timestamp aggiunti da Docker con `logs --timestamps` restano separati dai log applicativi.
+
+Dopo aver distribuito un'immagine contenente questa modifica, verificare il fuso e i log:
+
+```sh
+docker compose exec ip-blocklist-misp date -Is
+docker compose logs --tail=20 ip-blocklist-misp
+```
+
 ### Parametri operativi
 
 | Variabile | Valore predefinito | Funzione |
 |---|---:|---|
+| `TZ` | `Europe/Rome` | Fuso orario IANA dei log applicativi del container. |
 | `POLL_INTERVAL` | 300 | Secondi di attesa tra fine di un tentativo e inizio del successivo. Il primo tentativo parte all’avvio. |
 | `MISP_REQUEST_TIMEOUT` | 15 | Timeout I/O in secondi per richiesta. |
 | `MISP_UPDATE_TIMEOUT` | 180 | Durata massima prevista per un ciclo. Il limite viene controllato tra le richieste e durante la lettura; un’operazione I/O in corso può arrivare al proprio timeout. |
