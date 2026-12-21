@@ -3,6 +3,7 @@ services:
     image: ${IP_BLOCKLIST_IMAGE:-ghcr.io/shineofrider/ip-blocklist:v2.0.0}
     restart: unless-stopped
     environment:
+      TZ: ${TZ:-Europe/Rome}
       MISP_FEED_URL: ${MISP_FEED_URL:?Impostare MISP_FEED_URL}
       MISP_FEED_FORMAT: ${MISP_FEED_FORMAT:-misp-api}
       MISP_AUTH_MODE: ${MISP_AUTH_MODE:-api-key}
